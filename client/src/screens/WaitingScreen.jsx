@@ -9,7 +9,7 @@ import HowToPlay from '../components/HowToPlay.jsx';
 
 export default function WaitingScreen() {
   const { state, emit, dispatch } = useGame();
-  const { users, maxUserCnt, isPrivate, roomName, roomId, countdown, countdownSub, mySocketId } = state;
+  const { users, maxUserCnt, isPrivate, roomName, roomId, countdown, countdownSub, mySocketId, offlineIds } = state;
 
   const readyCount = users.filter(u => u.readyStatus === 'ready').length;
   const totalCount = users.length;
@@ -95,6 +95,7 @@ export default function WaitingScreen() {
               key={player.id}
               player={player}
               isMe={player.id === mySocketId}
+              offline={!!offlineIds[player.id]}
             />
           ))}
           {/* 빈 슬롯 */}

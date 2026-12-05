@@ -29,6 +29,7 @@ const initialState = {
   fxSeq: 0,                // 바닥에 놓인 카드마다 붙이는 고유 번호 (새로 놓인 카드만 애니메이션하기 위함)
   gameResult: null,        // { winner, finalScores }
   connectError: false,
+  offlineIds: {},          // { [playerId]: true } 연결이 끊겨 돌아오길 기다리는 플레이어
   chat: [],                // [{ userId, name, text, ts }] 같은 방의 채팅 (최근 100건)
   chatUnread: 0,
   chatOpen: false,         // 게임 화면의 채팅 시트가 열려 있는지
@@ -39,9 +40,11 @@ function reducer(state, action) {
   switch (action.type) {
 
     case 'SOCKET_READY':
-      // 소켓 연결 완료 — 서버가 부여한 임시 닉네임으로 바로 로비 진입
+      // 소켓 연결 완료 — 서버가 부여한 임시 닉네임으로 바로 로비 진입.
+      // 방에 있다가 연결이 너무 오래 끊겨 새로 접속한 경우에도 이전 방 화면 상태는 비운다.
       return {
         ...state,
+        ...(state.roomId ? reducer(state, { type: 'ROOM_LEFT' }) : null),
         screen: 'lobby',
         socketConnected: true,
         connectError: false,
@@ -86,6 +89,7 @@ function reducer(state, action) {
         discardedCount: 0,
         bellOrder: null,
         gameResult: null,
+        offlineIds: {},
       };
 
     case 'USERS_UPDATED':
@@ -93,7 +97,17 @@ function reducer(state, action) {
         ...state,
         users: action.users || [],
         maxUserCnt: action.maxUserCnt || state.maxUserCnt,
+        offlineIds: Object.fromEntries((action.users || []).filter(u => u.offline && u.id !== state.mySocketId).map(u => [u.id, true])),
       };
+
+    case 'PLAYER_CONNECTION': {
+      // 복구 시 서버가 놓친 메시지를 다시 보내면서 '내가 끊겼다'는 알림도 함께 온다. 나 자신은 표시하지 않는다
+      if (action.id === state.mySocketId) return state;
+      const offlineIds = { ...state.offlineIds };
+      if (action.connected) delete offlineIds[action.id];
+      else offlineIds[action.id] = true;
+      return { ...state, offlineIds };
+    }
 
     case 'NICKNAME_CHANGED':
       return { ...state, nickname: action.nickname };
@@ -251,6 +265,9 @@ function reducer(state, action) {
 export function GameProvider({ children }) {
   const [state, dispatch] = useReducer(reducer, initialState);
   const socketRef = useRef(null);
+  // 소켓 핸들러(처음 한 번 등록)에서 최신 상태를 읽기 위한 ref
+  const stateRef = useRef(state);
+  stateRef.current = state;
   // 지금 보고 있는 바닥 번호 (벨 시간 보정: 어떤 바닥을 보고 눌렀는지 서버에 알린다)
   const boardSeqRef = useRef(0);
 
@@ -262,17 +279,45 @@ export function GameProvider({ children }) {
     let bellOrderTimer = null;
 
     const socket = io(url, {
-      reconnectionAttempts: 5,
+      reconnectionAttempts: 10,
+      reconnectionDelayMax: 5000,
       transports: ['websocket', 'polling'],
     });
     socketRef.current = socket;
     const stopClockSync = startClockSync(socket);
 
+    let wasDisconnected = false;
     socket.on('connect', () => {
       // socket.id는 connect 이후 사용 가능
+      // 잠깐 끊겼다가 같은 연결로 복구됨 (방·게임 그대로 이어서 진행, 놓친 메시지는 서버가 다시 보내 준다)
+      if (wasDisconnected && socket.recovered) {
+        dispatch({ type: 'SHOW_NOTIFICATION', message: '다시 연결되었습니다.', notifType: 'success' });
+      }
+      wasDisconnected = false;
     });
 
+    socket.on('playerConnection', ({ id, connected }) => {
+      dispatch({ type: 'PLAYER_CONNECTION', id, connected });
+    });
+
+    // 휴대폰에서 다른 앱(카톡 등)으로 갔다 오면 그동안 재연결 시도가 멈추거나 다 소진될 수 있다.
+    // 화면으로 돌아오거나 네트워크가 다시 잡히면 바로 재연결한다 (끊긴 지 2분 안이면 방도 그대로 복구).
+    const reconnectNow = () => {
+      if (document.visibilityState === 'visible' && !socket.connected) socket.connect();
+    };
+    document.addEventListener('visibilitychange', reconnectNow);
+    window.addEventListener('online', reconnectNow);
+    window.addEventListener('pageshow', reconnectNow);
+    // 탭을 닫거나 다른 사이트로 이동할 때는 바로 나가기 처리 (방 자리를 붙잡아 두지 않음)
+    const onPageHide = (e) => {
+      if (!e.persisted) socket.disconnect();
+    };
+    window.addEventListener('pagehide', onPageHide);
+
     socket.on('connecting', ({ nickname, roomList }) => {
+      if (stateRef.current.roomId) {
+        dispatch({ type: 'SHOW_NOTIFICATION', message: '연결이 오래 끊겨 방에서 나왔습니다.', notifType: 'warning' });
+      }
       dispatch({
         type: 'SOCKET_READY',
         nickname,
@@ -420,6 +465,7 @@ export function GameProvider({ children }) {
 
     socket.on('disconnect', (reason) => {
       if (reason === 'io client disconnect') return;
+      wasDisconnected = true;
       dispatch({ type: 'SHOW_NOTIFICATION', message: '서버와 연결이 끊어졌습니다. 재연결 중...', notifType: 'warning' });
     });
 
@@ -437,6 +483,10 @@ export function GameProvider({ children }) {
     });
 
     return () => {
+      document.removeEventListener('visibilitychange', reconnectNow);
+      window.removeEventListener('online', reconnectNow);
+      window.removeEventListener('pageshow', reconnectNow);
+      window.removeEventListener('pagehide', onPageHide);
       clearTimeout(halliResultTimer);
       clearTimeout(bellOrderTimer);
       stopClockSync();

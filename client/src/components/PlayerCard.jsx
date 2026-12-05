@@ -3,10 +3,10 @@ import React from 'react';
 const STATUS_LABEL = { ready: '준비완료', playing: '게임중', waiting: '대기중' };
 const STATUS_CLASS = { ready: 'status-ready', playing: 'status-playing', waiting: 'status-waiting' };
 
-export default function PlayerCard({ player, isMe = false, cardCount = null }) {
+export default function PlayerCard({ player, isMe = false, cardCount = null, offline = false }) {
   const status = player.readyStatus || 'waiting';
   return (
-    <div className={`player-card ${status} ${player.manager ? 'manager' : ''} ${isMe ? 'is-me' : ''}`}>
+    <div className={`player-card ${status} ${player.manager ? 'manager' : ''} ${isMe ? 'is-me' : ''} ${offline ? 'offline' : ''}`}>
       <div className="player-info">
         <div className="player-avatar">
           {player.name ? player.name.charAt(0).toUpperCase() : '?'}
@@ -21,6 +21,7 @@ export default function PlayerCard({ player, isMe = false, cardCount = null }) {
               {STATUS_LABEL[status] || '대기중'}
             </span>
             {player.manager && <span className="badge bg-warning ms-1">방장</span>}
+            {offline && <span className="badge bg-secondary ms-1 offline-badge">연결 끊김</span>}
           </div>
         </div>
         {cardCount !== null && (
