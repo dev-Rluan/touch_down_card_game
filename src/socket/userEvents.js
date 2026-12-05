@@ -4,13 +4,11 @@
 const userService = require('../services/userServices');
 const roomService = require('../services/roomService');
 const { clearGameCountdown } = require('../utils/gameCountdown');
-const { limiters, cleanupSocket } = require('../utils/socketRateLimiter');
+const { limiters } = require('../utils/socketRateLimiter');
+const { generateNickname, sanitizeNickname } = require('../utils/nickname');
 const { withRoomLock } = require('../utils/roomLock');
-const { toPublicUser } = require('../utils/roomSerializer');
-const { scheduleLobbyBroadcast } = require('./lobbyBroadcast');
-const { syncAfterPlayerLeft } = require('./gameSync');
-
-const MAX_NICKNAME_LENGTH = 20;
+const { syncGameAfterLeave } = require('./leaveSync');
+const { toPublicRoom, toPublicRooms, toPublicUser, toPublicUsers } = require('../utils/publicView');
 
 /**
  * 사용자 관련 이벤트 핸들러 등록
@@ -22,7 +20,7 @@ module.exports = function(socket, io) {
   const sessionUser = socket.request?.user;
   const defaultName = sessionUser?.displayName
     ? sessionUser.displayName
-    : `User_${socket.id.substring(0, 8)}`;
+    : generateNickname();
 
   // 로비에 있는 클라이언트만 방 목록 업데이트를 받도록 로비 룸에 참가
   socket.join('lobby');
@@ -30,10 +28,10 @@ module.exports = function(socket, io) {
   (async () => {
     try {
       await userService.connectUser(socket.id, defaultName);
-      const waitingRooms = await roomService.getWaitingRoomSummaries();
+      const waitingRooms = await roomService.getWaitingRooms();
       socket.emit('connecting', {
         nickname: defaultName,
-        roomList: waitingRooms,
+        roomList: toPublicRooms(waitingRooms),
         // 로그인 사용자면 계정 정보도 함께 전달
         account: sessionUser
           ? {
@@ -65,19 +63,20 @@ module.exports = function(socket, io) {
       return;
     }
     try {
-      const name = typeof newName === 'string' ? newName.trim() : '';
-      if (!name) {
+      const cleanName = sanitizeNickname(newName);
+      if (!cleanName) {
         socket.emit('name change error', '닉네임을 입력해주세요.');
         return;
       }
-      if (name.length > MAX_NICKNAME_LENGTH) {
-        socket.emit('name change error', `닉네임은 ${MAX_NICKNAME_LENGTH}자 이하로 입력해주세요.`);
+      // 방 플레이어 목록에는 입장할 때의 이름이 저장되므로, 방 안에서 바꾸면 화면마다 이름이 달라진다
+      if (await userService.getUserRoom(socket.id)) {
+        socket.emit('name change error', '방에서는 닉네임을 바꿀 수 없습니다.');
         return;
       }
 
-      await userService.updateUserName(socket.id, name);
-      socket.emit('name change successful', name);
-      console.log(`[User] ${socket.id} 닉네임 변경: ${name}`);
+      await userService.updateUserName(socket.id, cleanName);
+      socket.emit('name change successful', cleanName);
+      console.log(`[User] ${socket.id} 닉네임 변경: ${cleanName}`);
     } catch (error) {
       console.error('[change name Error]', error);
       socket.emit('name change error', error.message);
@@ -85,53 +84,35 @@ module.exports = function(socket, io) {
   });
 
   /**
-   * 채팅 메시지 이벤트
-   */
-  socket.on('chat message', async (message) => {
-    try {
-      if (!message || !message.trim()) {
-        return;
-      }
-
-      const userName = await userService.getUserName(socket.id);
-      const chatData = {
-        user: userName,
-        message: message.trim(),
-        timestamp: new Date().toISOString()
-      };
-
-      console.log(`[Chat] ${userName}: ${message.trim()}`);
-      io.emit('chat message', chatData);
-    } catch (error) {
-      console.error('[chat message Error]', error);
-    }
-  });
-
-  /**
    * 연결 해제 이벤트
    */
   socket.on('disconnect', async () => {
+    const { cleanupSocket } = require('../utils/socketRateLimiter');
     cleanupSocket(socket.id);
     try {
       console.log(`[Socket] 클라이언트 연결 해제: ${socket.id}`);
 
+      // 여러 명이 동시에 끊겨도 방 상태(JSON 통째 읽고-쓰기)가 서로 덮어쓰이지 않도록 방 단위로 직렬화
       const roomId = await userService.getUserRoom(socket.id);
       if (roomId) {
-        const result = await withRoomLock(roomId, async () => {
-          const leaveResult = await roomService.leaveRoom(socket.id, roomId);
-          // 게임 도중 이탈 시 남은 플레이어의 턴/종료 상태 갱신
-          await syncAfterPlayerLeft(io, leaveResult);
-          return leaveResult;
-        });
-        clearGameCountdown(io, roomId, 'user-disconnected');
+        await withRoomLock(roomId, async () => {
+          const currentRoom = await roomService.getRoomByUser(socket.id);
+          if (!currentRoom) return;
+          const result = await roomService.leaveRoom(socket.id, currentRoom.id);
+          clearGameCountdown(io, currentRoom.id, 'user-disconnected');
 
-        if (!result.roomRemoved) {
-          socket.to(roomId).emit('leaveUser', {
-            users: result.updatedUsers.map(toPublicUser),
-            newManager: result.newManager ? toPublicUser(result.newManager) : null
-          });
-        }
-        scheduleLobbyBroadcast(io);
+          if (!result.roomRemoved) {
+            socket.to(currentRoom.id).emit('leaveUser', {
+              users: toPublicUsers(result.updatedUsers),
+              newManager: toPublicUser(result.newManager)
+            });
+            // 게임 중 연결이 끊긴 경우에도 남은 사람들의 차례/플레이어 목록을 맞추거나 게임을 종료한다
+            await syncGameAfterLeave(io, currentRoom.id);
+          }
+
+          const rooms = await roomService.getWaitingRooms();
+          io.to('lobby').emit('roomList', toPublicRooms(rooms));
+        });
       }
 
       await userService.disconnectUser(socket.id);

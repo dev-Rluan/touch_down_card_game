@@ -10,6 +10,13 @@ function playerHasCards(player) {
   return Array.isArray(player.cardPack) && player.cardPack.length > 0;
 }
 
+// 각 플레이어 더미의 맨 위 카드 (벨 판정 대상)
+function topCardsOf(room) {
+  return Object.values(room.gameState.playerStacks)
+    .filter(stack => stack.length > 0)
+    .map(stack => stack[stack.length - 1]);
+}
+
 function markPlayerActiveState(player) {
   player.isActive = playerHasCards(player);
 }
@@ -63,6 +70,9 @@ const startGame = async (roomId) => {
     centerCards: [], // 전체 중앙 카드 (히스토리용)
     playerStacks: {}, // 각 플레이어별 카드 스택 { playerId: [cards] }
     discardedCards: [], // 할리갈리 실패 시 버린 카드들
+    boardSeq: 0, // 바닥 번호: 카드가 나오거나 벨 성공으로 바닥이 비워질 때마다 +1 (벨 시간 보정용)
+    prevTopCards: null, // 마지막 카드가 나오기 직전의 맨 위 카드들
+    lastPlayAt: 0, // 마지막 카드가 나온 서버 시각
     gameStartTime: new Date().toISOString(),
     lastActionTime: new Date().toISOString()
   };
@@ -85,10 +95,6 @@ const startGame = async (roomId) => {
     user.readyStatus = 'playing'; // 게임중 상태로 변경
   });
 
-  // 남은 덱(기록 용도) 저장: 분배 후 각 플레이어 카드 수 총합을 제외한 남은 수
-  const totalDealt = room.users.reduce((sum, u) => sum + (u.cardPack?.length || 0), 0);
-  room.gameState.remainingDeck = Math.max(deck.length - totalDealt, 0);
-
   // 첫 번째 플레이어 설정
   room.gameState.currentTurn = 0;
 
@@ -103,8 +109,7 @@ const startGame = async (roomId) => {
  * @param {string} roomId - 방 ID
  * @returns {Object} 게임 상태
  */
-const getGameState = async (roomId) => {
-  const room = await getRoomById(roomId);
+const buildGameState = (room) => {
   if (!room) {
     throw new Error('방을 찾을 수 없습니다.');
   }
@@ -113,26 +118,18 @@ const getGameState = async (roomId) => {
     throw new Error('게임이 시작되지 않았습니다.');
   }
 
-  return buildGameState(room);
-};
-
-/**
- * 이미 조회한 room 객체로 공개 게임 상태를 만든다 (추가 Redis 조회 없음)
- * @param {Object} room
- * @returns {Object} 게임 상태
- */
-function buildGameState(room) {
   normalizeCurrentTurn(room);
 
-  // centerCards 전체 배열은 계속 커지고 클라이언트는 장수만 필요하므로 개수만 전송
   return {
     roomId: room.id,
     status: room.status,
     phase: room.gameState.phase,
     currentTurn: room.gameState.currentTurn,
-    centerCardCount: room.gameState.centerCards.length,
-    discardedCards: room.gameState.discardedCards || [],
-    remainingDeck: room.gameState.remainingDeck,
+    // 중앙 카드는 계속 쌓이는 목록이고 각 더미의 아래 카드는 가려진 카드이므로 장수만 보낸다
+    centerCount: (room.gameState.centerCards || []).length,
+    // 버림 더미는 뒤집어 놓은 카드 — 내용은 공개하지 않고 장수만
+    discardedCount: (room.gameState.discardedCards || []).length,
+    boardSeq: room.gameState.boardSeq || 0,
     players: room.users.map(user => ({
       id: user.id,
       name: user.name,
@@ -143,22 +140,28 @@ function buildGameState(room) {
     gameStartTime: room.gameState.gameStartTime,
     lastActionTime: room.gameState.lastActionTime
   };
-}
+};
+
+const getGameState = async (roomId) => buildGameState(await getRoomById(roomId));
 
 /**
  * 카드 내기
  * @param {string} roomId - 방 ID
  * @param {string} playerId - 플레이어 ID
- * @param {number} cardIndex - 내는 카드 인덱스
+ * @param {number} _cardIndex - (무시) 예전 클라이언트 호환용. 항상 덱 맨 위 카드를 낸다 — 덱 중간 카드를 골라 낼 수 없게
+ * @param {Object} [preloadedRoom] - 호출자가 이미 읽어 둔 방 객체 (있으면 다시 읽지 않는다).
+ *   호출자는 방 락을 잡은 상태여야 하며, 이 객체가 변경·저장된다.
  * @returns {Object} 카드 내기 결과
  */
-const playCard = async (roomId, playerId, cardIndex) => {
-  const room = await getRoomById(roomId);
+const playCard = async (roomId, playerId, _cardIndex, preloadedRoom) => {
+  const cardIndex = 0;
+  const room = preloadedRoom || await getRoomById(roomId);
   if (!room || !room.gameState) {
     throw new Error('게임이 시작되지 않았습니다.');
   }
 
-  if (room.gameState.phase !== 'playing') {
+  // 끝난 게임(phase 'finished', 방은 waiting)에서 카드를 내면 상태가 다시 바뀌므로 거부한다
+  if (room.status !== 'playing' || room.gameState.phase !== 'playing') {
     throw new Error('게임이 진행 중이 아닙니다.');
   }
 
@@ -176,11 +179,16 @@ const playCard = async (roomId, playerId, cardIndex) => {
     if (!playerHasCards(player)) {
       markPlayerActiveState(player);
       advanceTurn(room);
-      await saveRoomState(room);
+      await saveRoomState(room, { reindex: false });
       throw new Error('카드가 없어 탈락했습니다.');
     }
     throw new Error('유효하지 않은 카드입니다.');
   }
+
+  // 벨 시간 보정: 이 카드가 깔리기 직전의 바닥을 기억해 둔다 (그 바닥을 보고 누른 벨은 그 바닥으로 판정)
+  room.gameState.prevTopCards = topCardsOf(room);
+  room.gameState.boardSeq = (room.gameState.boardSeq || 0) + 1;
+  room.gameState.lastPlayAt = Date.now();
 
   // 카드 내기
   const playedCard = player.cardPack.splice(cardIndex, 1)[0];
@@ -193,11 +201,8 @@ const playCard = async (roomId, playerId, cardIndex) => {
   room.gameState.playerStacks[playerId].push(playedCard);
 
   // 할리갈리 조건 확인 (각 플레이어의 맨 위 카드만 체크)
-  const topCards = Object.values(room.gameState.playerStacks)
-    .filter(stack => stack.length > 0)
-    .map(stack => stack[stack.length - 1]); // 각 스택의 맨 위 카드
-  const isHalliGalli = checkHalliGalli(topCards);
-  
+  const isHalliGalli = checkHalliGalli(topCardsOf(room));
+
   // 턴 넘기기
   markPlayerActiveState(player);
   advanceTurn(room);
@@ -205,7 +210,8 @@ const playCard = async (roomId, playerId, cardIndex) => {
 
   console.log(`[Game] 카드 내기 - 플레이어: ${player.name}, 카드: ${playedCard.fruit} ${playedCard.count}개`);
 
-  await saveRoomState(room);
+  // 게임 중에는 방 이름/상태가 바뀌지 않으므로 색인 갱신 생략
+  await saveRoomState(room, { reindex: false });
 
   return {
     playedCard,
@@ -213,8 +219,7 @@ const playCard = async (roomId, playerId, cardIndex) => {
     isHalliGalli,
     nextTurn: room.gameState.currentTurn,
     playerCardCount: player.cardPack.length,
-    // 호출 측에서 재조회 없이 후속 처리(손패 전송, 종료 판정)를 하기 위한 최신 room
-    room
+    boardSeq: room.gameState.boardSeq
   };
 };
 
@@ -222,10 +227,13 @@ const playCard = async (roomId, playerId, cardIndex) => {
  * 할리갈리 처리
  * @param {string} roomId - 방 ID
  * @param {string} playerId - 플레이어 ID
+ * @param {Object} [preloadedRoom] - 호출자가 이미 읽어 둔 방 객체 (playCard 와 동일한 규칙)
+ * @param {{usePrevBoard?: boolean}} [opts] - usePrevBoard: 마지막 카드가 깔리기 직전 바닥으로 판정
+ *   (그 바닥을 보고 눌렀는데 네트워크 때문에 새 카드보다 늦게 도착한 벨 — 호출자가 조건을 검사한다)
  * @returns {Object} 할리갈리 처리 결과
  */
-const handleHalliGalli = async (roomId, playerId) => {
-  const room = await getRoomById(roomId);
+const handleHalliGalli = async (roomId, playerId, preloadedRoom, { usePrevBoard = false } = {}) => {
+  const room = preloadedRoom || await getRoomById(roomId);
   if (!room || !room.gameState) {
     throw new Error('게임이 시작되지 않았습니다.');
   }
@@ -245,12 +253,14 @@ const handleHalliGalli = async (roomId, playerId) => {
     throw new Error('플레이어를 찾을 수 없습니다.');
   }
 
-  // 동시 벨 요청은 소켓 핸들러의 withRoomLock으로 직렬화된다.
-  // (먼저 처리된 성공 이후의 요청은 위의 '아직 카드가 없습니다' 검증에 걸린다)
+  // 카드를 모두 잃은 플레이어는 탈락: 벨로 카드를 가져가 다시 살아나지 못한다 (3인 이상에서 게임이 계속되는 동안)
+  if (!playerHasCards(player)) {
+    throw new Error('카드를 모두 잃어 탈락했습니다.');
+  }
+
   // 할리갈리 조건 확인 (각 플레이어의 맨 위 카드만 체크, 버림 카드 제외)
-  const topCards = Object.values(room.gameState.playerStacks)
-    .filter(stack => stack.length > 0)
-    .map(stack => stack[stack.length - 1]); // 각 스택의 맨 위 카드
+  const judgedOnPrev = Boolean(usePrevBoard && Array.isArray(room.gameState.prevTopCards));
+  const topCards = judgedOnPrev ? room.gameState.prevTopCards : topCardsOf(room);
   const isHalliGalli = checkHalliGalli(topCards);
 
   // 디버깅: 맨 위 카드 상태 로깅
@@ -276,15 +286,17 @@ const handleHalliGalli = async (roomId, playerId) => {
     room.gameState.centerCards = [];
     room.gameState.discardedCards = [];
 
-    // 각 플레이어의 스택도 초기화
+    // 각 플레이어의 스택도 초기화 (바닥이 비워졌으므로 새 바닥 번호)
     Object.keys(room.gameState.playerStacks).forEach(pid => {
       room.gameState.playerStacks[pid] = [];
     });
+    room.gameState.boardSeq = (room.gameState.boardSeq || 0) + 1;
+    room.gameState.prevTopCards = null;
 
     console.log(`[Game] 할리갈리 성공! - 플레이어: ${player.name}, 획득: 중앙 ${centerCardsCount}장 + 버림 ${discardedCardsCount}장 = 총 ${totalCardsGained}점, 현재 덱: ${player.cardPack.length}장`);
 
     markPlayerActiveState(player);
-    await saveRoomState(room);
+    await saveRoomState(room, { reindex: false });
 
     return {
       success: true,
@@ -294,45 +306,30 @@ const handleHalliGalli = async (roomId, playerId) => {
       discardedCardsGained: discardedCardsCount,
       newScore: player.score,
       playerCardCount: player.cardPack.length,
+      judgedOnPrev,
+      boardSeq: room.gameState.boardSeq,
       centerCards: [],
-      discardedCards: [],
-      room
+      discardedCards: []
     };
   } else {
-    // 실패: 덱 맨 아래 카드 1장 버리기 (버림 카드 덱으로)
-    if (player.cardPack.length > 0) {
-      const discardedCard = player.cardPack.pop(); // 배열의 마지막 요소(맨 아래 카드) 제거
-      room.gameState.discardedCards.push(discardedCard);
+    // 실패: 덱 맨 아래 카드 1장 버리기 (버림 카드 덱으로). 마지막 1장이면 이걸로 탈락한다
+    const discardedCard = player.cardPack.pop(); // 배열의 마지막 요소(맨 아래 카드) 제거
+    room.gameState.discardedCards.push(discardedCard);
 
-      console.log(`[Game] 할리갈리 실패 - 플레이어: ${player.name}, 카드 버림: ${discardedCard.fruit} ${discardedCard.count}개`);
+    console.log(`[Game] 할리갈리 실패 - 플레이어: ${player.name}, 카드 버림: ${discardedCard.fruit} ${discardedCard.count}개`);
 
-      markPlayerActiveState(player);
-      normalizeCurrentTurn(room);
-      await saveRoomState(room);
-
-      return {
-        success: false,
-        playerName: player.name,
-        discardedCard,
-        playerCardCount: player.cardPack.length,
-        centerCards: room.gameState.centerCards,
-        discardedCards: room.gameState.discardedCards,
-        room
-      };
-    }
-
-    // 카드가 없을 경우에도 실패 응답
     markPlayerActiveState(player);
     normalizeCurrentTurn(room);
-    await saveRoomState(room);
+    await saveRoomState(room, { reindex: false });
 
     return {
       success: false,
       playerName: player.name,
-      playerCardCount: 0,
+      discardedCard,
+      judgedOnPrev,
+      boardSeq: room.gameState.boardSeq,
       centerCards: room.gameState.centerCards,
-      discardedCards: room.gameState.discardedCards,
-      room
+      discardedCards: room.gameState.discardedCards
     };
   }
 };
@@ -340,16 +337,12 @@ const handleHalliGalli = async (roomId, playerId) => {
 /**
  * 게임 종료 확인
  * @param {string} roomId - 방 ID
- * @param {Object} [loadedRoom] - 이미 조회한 room (전달 시 Redis 재조회 생략)
+ * @param {Object} [preloadedRoom] - 호출자가 이미 읽어 둔 방 객체 (playCard 와 동일한 규칙)
  * @returns {Object} 게임 종료 정보
  */
-const checkGameEnd = async (roomId, loadedRoom) => {
-  const room = loadedRoom || await getRoomById(roomId);
-  if (!room || !room.gameState || room.gameState.phase !== 'playing') {
-    return { isEnded: false };
-  }
-
-  if (room.users.length === 0) {
+const checkGameEnd = async (roomId, preloadedRoom) => {
+  const room = preloadedRoom || await getRoomById(roomId);
+  if (!room || !room.gameState) {
     return { isEnded: false };
   }
 
@@ -394,38 +387,11 @@ const checkGameEnd = async (roomId, loadedRoom) => {
   return { isEnded: false };
 };
 
-/**
- * 게임 리셋
- * @param {string} roomId - 방 ID
- */
-const resetGame = async (roomId) => {
-  const room = await getRoomById(roomId);
-  if (!room) {
-    throw new Error('방을 찾을 수 없습니다.');
-  }
-
-  // 게임 상태 초기화
-  room.status = 'waiting';
-  room.gameState = null;
-  
-  // 플레이어 상태 초기화
-  room.users.forEach(user => {
-    user.cardPack = [];
-    user.score = 0;
-    user.isActive = false;
-    user.readyStatus = 'waiting';
-  });
-
-  console.log(`[Game] 게임 리셋 - 방: ${room.name}`);
-  await saveRoomState(room);
-};
-
 module.exports = { 
   startGame, 
   getGameState, 
-  buildGameState,
+  buildGameState, 
   playCard, 
   handleHalliGalli, 
-  checkGameEnd, 
-  resetGame 
+  checkGameEnd
 };

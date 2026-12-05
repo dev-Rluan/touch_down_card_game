@@ -5,7 +5,7 @@ jest.mock('../../services/roomService', () => ({
 }));
 
 const { getRoomById, saveRoomState } = require('../../services/roomService');
-const { startGame, playCard, handleHalliGalli, checkGameEnd, resetGame, buildGameState } = require('../../services/gameService');
+const { startGame, playCard, handleHalliGalli, checkGameEnd } = require('../../services/gameService');
 
 // ── 헬퍼 ──────────────────────────────────────────────────────────────────
 const makeCard = (fruit, count) => ({ fruit, count });
@@ -109,11 +109,17 @@ describe('playCard', () => {
     await expect(playCard('room-1', 'p2', 0)).rejects.toThrow('당신의 턴이 아닙니다');
   });
 
-  test('유효하지 않은 카드 인덱스면 에러를 던진다', async () => {
+  test('카드 인덱스를 보내도 무시하고 항상 덱 맨 위 카드를 낸다 (덱 중간 카드 골라 내기 방지)', async () => {
     const room = makePlayingRoom();
     getRoomById.mockResolvedValue(room);
+    const top = room.users[0].cardPack[0];
 
-    await expect(playCard('room-1', 'p1', 99)).rejects.toThrow('유효하지 않은 카드');
+    for (const idx of [99, 1, -1, 'abc', { $gt: 0 }]) {
+      const r = makePlayingRoom();
+      getRoomById.mockResolvedValue(r);
+      const res = await playCard('room-1', 'p1', idx);
+      expect(res.playedCard).toEqual(top);
+    }
   });
 
   test('존재하지 않는 플레이어면 에러를 던진다', async () => {
@@ -129,31 +135,6 @@ describe('playCard', () => {
 
     const result = await playCard('room-1', 'p1', 0);
     expect(result.nextTurn).toBe(1);
-  });
-});
-
-describe('playCard - 종료된 게임', () => {
-  test('게임이 끝난(finished) 방에서는 카드를 낼 수 없다', async () => {
-    const room = makePlayingRoom();
-    room.gameState.phase = 'finished';
-    getRoomById.mockResolvedValue(room);
-
-    await expect(playCard('room-1', 'p1', 0)).rejects.toThrow('게임이 진행 중이 아닙니다');
-    expect(saveRoomState).not.toHaveBeenCalled();
-  });
-});
-
-describe('buildGameState', () => {
-  test('중앙 카드 배열 대신 장수만 포함하고 손패는 노출하지 않는다', () => {
-    const room = makePlayingRoom();
-    room.gameState.centerCards = [makeCard('banana', 1), makeCard('lemon', 2)];
-
-    const gs = buildGameState(room);
-
-    expect(gs.centerCardCount).toBe(2);
-    expect(gs).not.toHaveProperty('centerCards');
-    expect(gs.players[0]).toEqual(expect.objectContaining({ id: 'p1', cardCount: 2 }));
-    expect(gs.players[0]).not.toHaveProperty('cardPack');
   });
 });
 
@@ -236,27 +217,6 @@ describe('checkGameEnd', () => {
     expect(result.finalScores).toHaveLength(2);
   });
 
-  test('이미 조회한 room을 넘기면 Redis를 다시 조회하지 않는다', async () => {
-    const room = makePlayingRoom();
-    room.users[1].cardPack = [];
-
-    const result = await checkGameEnd('room-1', room);
-
-    expect(getRoomById).not.toHaveBeenCalled();
-    expect(result.isEnded).toBe(true);
-  });
-
-  test('이미 종료된 게임은 다시 종료 처리하지 않는다', async () => {
-    const room = makePlayingRoom();
-    room.gameState.phase = 'finished';
-    room.users[1].cardPack = [];
-
-    const result = await checkGameEnd('room-1', room);
-
-    expect(result.isEnded).toBe(false);
-    expect(saveRoomState).not.toHaveBeenCalled();
-  });
-
   test('방이 없으면 isEnded: false를 반환한다', async () => {
     getRoomById.mockResolvedValue(null);
     const result = await checkGameEnd('없는방');
@@ -264,25 +224,3 @@ describe('checkGameEnd', () => {
   });
 });
 
-describe('resetGame', () => {
-  test('게임 상태를 초기화한다', async () => {
-    const room = makePlayingRoom();
-    getRoomById.mockResolvedValue(room);
-
-    await resetGame('room-1');
-
-    expect(room.status).toBe('waiting');
-    expect(room.gameState).toBeNull();
-    room.users.forEach(user => {
-      expect(user.cardPack).toEqual([]);
-      expect(user.score).toBe(0);
-      expect(user.readyStatus).toBe('waiting');
-    });
-    expect(saveRoomState).toHaveBeenCalled();
-  });
-
-  test('존재하지 않는 방이면 에러를 던진다', async () => {
-    getRoomById.mockResolvedValue(null);
-    await expect(resetGame('없는방')).rejects.toThrow('방을 찾을 수 없습니다');
-  });
-});

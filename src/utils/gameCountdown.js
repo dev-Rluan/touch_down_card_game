@@ -3,10 +3,9 @@
  */
 
 const gameService = require('../services/gameService');
-const roomService = require('../services/roomService');
 const { withRoomLock } = require('./roomLock');
-const { toPublicUser } = require('./roomSerializer');
-const { scheduleLobbyBroadcast } = require('../socket/lobbyBroadcast');
+const { broadcastLobby } = require('../socket/lobbyBroadcast');
+const roomService = require('../services/roomService');
 
 // 방별 게임 시작 카운트다운 타이머 관리
 const gameStartTimers = new Map(); // roomId -> { intervalId, timeoutId, secondsLeft }
@@ -61,47 +60,68 @@ async function startGameCountdown(io, roomId) {
   }, 1000);
 
   const timeoutId = setTimeout(() => {
-    withRoomLock(roomId, async () => {
-      // 이미 취소된 카운트다운이면 무시 (취소와 타이머 만료가 겹친 경우)
-      if (gameStartTimers.get(roomId)?.timeoutId !== timeoutId) return;
+    (async () => {
+      // 시작 가능 여부 확인과 게임 시작을 하나의 락 구간으로 묶어, 그 사이 퇴장/준비 취소와 경합하지 않게 한다
+      const gameStartData = await withRoomLock(roomId, async () => {
+        const latestRoom = await roomService.getRoomById(roomId);
+        if (!canStartGame(latestRoom)) {
+          clearGameCountdown(io, roomId, 'condition-changed');
+          return null;
+        }
+        clearGameCountdown(io, roomId, 'completed');
+        return gameService.startGame(roomId);
+      }).catch((error) => {
+        console.error('[Game Start Error]', error);
+        io.to(roomId).emit('gameStartError', error.message);
+        return null;
+      });
+      if (!gameStartData) return;
 
-      const latestRoom = await roomService.getRoomById(roomId);
-      if (!canStartGame(latestRoom)) {
-        clearGameCountdown(io, roomId, 'condition-changed');
-        return;
-      }
-
-      clearGameCountdown(io, roomId, 'completed');
       try {
-        const room = await gameService.startGame(roomId);
         const publicData = {
-          roomId: room.id,
-          status: room.status,
-          players: room.users.map(u => ({
-            ...toPublicUser(u),
+          roomId: gameStartData.id,
+          status: gameStartData.status,
+          players: gameStartData.users.map(u => ({
+            id: u.id,
+            name: u.name,
             cardCount: Array.isArray(u.cardPack) ? u.cardPack.length : 0,
+            readyStatus: u.readyStatus,
+            manager: u.manager
           })),
-          currentTurn: room.gameState?.currentTurn ?? 0,
-          centerCards: room.gameState?.centerCards?.length ?? 0
+          currentTurn: gameStartData.gameState?.currentTurn ?? 0,
+          centerCount: gameStartData.gameState?.centerCards?.length ?? 0
         };
         io.to(roomId).emit('gameStart', {
           message: '게임이 시작됩니다!',
           gameData: publicData
         });
+        // 시작된 방은 대기 목록에서 빠졌으므로 로비 화면도 갱신한다
+        broadcastLobby(io).catch(err => console.error('[lobby broadcast Error]', err));
 
-        // startGame이 반환한 room으로 바로 손패/상태 전송 (재조회·지연 없음)
-        room.users.forEach(u => {
-          io.to(u.id).emit('yourHand', { cards: u.cardPack || [] });
-        });
-        io.to(roomId).emit('gameState', gameService.buildGameState(room));
+        const latestRoomSnapshot = await roomService.getRoomById(roomId);
+        if (latestRoomSnapshot && Array.isArray(latestRoomSnapshot.users)) {
+          latestRoomSnapshot.users.forEach(u => {
+            try {
+              io.to(u.id).emit('yourHand', { count: (u.cardPack || []).length }); // 내용 없이 장수만
+            } catch (e) {
+              console.error('[yourHand emit Error]', e);
+            }
+          });
+        }
 
-        // 게임 중인 방은 로비 목록에서 빠진다
-        scheduleLobbyBroadcast(io);
+        setTimeout(async () => {
+          try {
+            const gameState = await gameService.getGameState(roomId);
+            io.to(roomId).emit('gameState', gameState);
+          } catch (err) {
+            console.error('[gameState emit after start Error]', err);
+          }
+        }, 100);
       } catch (error) {
         console.error('[Game Start Error]', error);
         io.to(roomId).emit('gameStartError', error.message);
       }
-    }).catch((err) => {
+    })().catch((err) => {
       console.error('[gameCountdown Timeout Error]', err);
       clearGameCountdown(io, roomId, 'error');
     });

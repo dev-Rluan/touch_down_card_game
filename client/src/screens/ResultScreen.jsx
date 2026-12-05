@@ -1,15 +1,13 @@
 import React, { useEffect } from 'react';
 import { useGame } from '../context/GameContext.jsx';
 import AdBanner from '../components/AdBanner.jsx';
+import ChatPanel from '../components/ChatPanel.jsx';
+import Icon from '../components/Icon.jsx';
 
-// 화면을 떠나면 남은 타이머와 조각을 정리할 수 있도록 cleanup 함수를 반환
 function createConfetti() {
   const colors = ['#ff0', '#f0f', '#0ff', '#0f0', '#f00'];
-  const timers = [];
-  const pieces = [];
-  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return () => {};
   for (let i = 0; i < 50; i++) {
-    timers.push(setTimeout(() => {
+    setTimeout(() => {
       const el = document.createElement('div');
       el.style.cssText = `
         position: fixed; width: 10px; height: 10px;
@@ -19,14 +17,9 @@ function createConfetti() {
         animation: confetti 3s linear forwards;
       `;
       document.body.appendChild(el);
-      pieces.push(el);
-      timers.push(setTimeout(() => el.remove(), 3000));
-    }, i * 30));
+      setTimeout(() => el.remove(), 3000);
+    }, i * 30);
   }
-  return () => {
-    timers.forEach(clearTimeout);
-    pieces.forEach(el => el.remove());
-  };
 }
 
 export default function ResultScreen() {
@@ -39,12 +32,17 @@ export default function ResultScreen() {
 
   useEffect(() => {
     document.body.classList.remove('in-game');
-    if (isWinner) return createConfetti();
+    if (isWinner) createConfetti();
   }, [isWinner]);
 
   function handlePlayAgain() {
-    // 같은 방에서 재시작: 대기 화면으로 돌아가기 (서버가 보낸 최신 준비 상태 사용)
-    dispatch({ type: 'BACK_TO_WAITING' });
+    // 같은 방에서 재시작: 대기 화면으로 돌아가기
+    dispatch({ type: 'ROOM_JOINED', room: {
+      id: state.roomId,
+      name: state.roomName,
+      users: state.users,
+      maxUserCnt: state.maxUserCnt,
+    }});
   }
 
   function handleLobby() {
@@ -56,7 +54,9 @@ export default function ResultScreen() {
   return (
     <div className="container-fluid py-4" style={{ minHeight: '100vh' }}>
       <div className="row justify-content-center">
-        <div className="col-lg-6 col-md-8">
+        <div className="col-lg-6 col-md-8 result-layout">
+          <div className="result-main">
+          <div className="result-brand"><img src="/public/brand/pebblecraft-mark.svg" alt="" width="32" height="32" /><span>Pebblecraft · Touch Down</span></div>
           <div className="card text-center mb-3">
             <div className="card-body py-4">
               <div style={{ fontSize: '4rem' }}>{isWinner ? '🏆' : '😢'}</div>
@@ -87,16 +87,21 @@ export default function ResultScreen() {
             </div>
           </div>
 
-          {/* AdSense 게임 종료 광고 */}
-          <AdBanner slot={window.__ADSENSE_GAME_END_SLOT__} className="mb-3" />
-
-          <div className="d-flex gap-2 justify-content-center">
+          <div className="d-flex gap-2 justify-content-center result-actions">
             <button className="btn btn-success" onClick={handlePlayAgain}>
-              <i className="icon ion-refresh me-2" />다시 하기
+              <Icon name="refresh" className="me-2" />다시 하기
             </button>
             <button className="btn btn-outline-light" onClick={handleLobby}>
-              <i className="icon ion-home me-2" />로비로
+              <Icon name="home" className="me-2" />로비로
             </button>
+          </div>
+
+          {/* AdSense 게임 종료 광고 */}
+          <AdBanner slot={window.__ADSENSE_GAME_END_SLOT__} className="mt-3" />
+          </div>
+
+          <div className="chat-wrap result-chat">
+            <ChatPanel variant="inline" />
           </div>
         </div>
       </div>

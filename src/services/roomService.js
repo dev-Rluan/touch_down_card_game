@@ -2,7 +2,7 @@
 const { v4: uuidv4 } = require('uuid');
 const { ensureRedisConnection } = require('../config/redisClient');
 const userService = require('./userServices');
-const { toRoomSummary } = require('../utils/roomSerializer');
+const { sanitizeRoomName } = require('../utils/nickname');
 
 const ROOM_DATA_PREFIX = 'room:data:';
 const WAITING_ROOMS_SET = 'rooms:waiting';
@@ -19,47 +19,31 @@ async function fetchRoom(roomId) {
   return raw ? JSON.parse(raw) : null;
 }
 
-// 여러 명령을 MULTI로 묶어 1회 왕복으로 처리 (순차 await 대비 RTT 감소 + 원자성)
-async function persistRoom(room) {
+/**
+ * 방 저장
+ * @param {Object} room
+ * @param {{reindex?: boolean}} [options]
+ *   reindex=false 이면 방 데이터만 저장한다. 이름 색인(ROOM_NAME_HASH)과 대기 방 목록(WAITING_ROOMS_SET)은
+ *   방 생성/입장/퇴장/게임 시작/종료처럼 이름·상태가 바뀔 때만 갱신하면 되므로,
+ *   카드 내기·벨 같은 게임 중 고빈도 경로에서는 끄고 Redis 명령 수를 줄인다.
+ */
+async function persistRoom(room, { reindex = true } = {}) {
   const redis = await ensureRedisConnection();
-  const tx = redis.multi()
-    .set(getRoomKey(room.id), JSON.stringify(room))
-    .hSet(ROOM_NAME_HASH, room.name, room.id);
+  await redis.set(getRoomKey(room.id), JSON.stringify(room));
+  if (!reindex) return;
+  await redis.hSet(ROOM_NAME_HASH, room.name, room.id);
   if (room.status === 'waiting') {
-    tx.sAdd(WAITING_ROOMS_SET, room.id);
+    await redis.sAdd(WAITING_ROOMS_SET, room.id);
   } else {
-    tx.sRem(WAITING_ROOMS_SET, room.id);
+    await redis.sRem(WAITING_ROOMS_SET, room.id);
   }
-  await tx.exec();
 }
 
 async function removeRoom(room) {
   const redis = await ensureRedisConnection();
-  await redis.multi()
-    .del(getRoomKey(room.id))
-    .sRem(WAITING_ROOMS_SET, room.id)
-    .hDel(ROOM_NAME_HASH, room.name)
-    .exec();
-}
-
-/**
- * 게임 진행 중 플레이어가 빠질 때 턴/스택 정보를 보정한다.
- * (users 배열에서 제거하기 전에 호출)
- * @returns {boolean} 게임 진행 중이었는지 여부
- */
-function detachPlayerFromGame(room, userIndex, socketId) {
-  const gs = room.gameState;
-  if (room.status !== 'playing' || !gs || gs.phase !== 'playing') return false;
-
-  // 나간 플레이어의 맨 위 카드는 더 이상 할리갈리 판정에 포함하지 않는다.
-  // (이미 낸 카드는 centerCards에 남아 벨 성공 시 획득 가능)
-  if (gs.playerStacks) delete gs.playerStacks[socketId];
-
-  const turn = gs.currentTurn ?? 0;
-  if (userIndex < turn) {
-    gs.currentTurn = turn - 1;
-  }
-  return true;
+  await redis.del(getRoomKey(room.id));
+  await redis.sRem(WAITING_ROOMS_SET, room.id);
+  await redis.hDel(ROOM_NAME_HASH, room.name);
 }
 
 async function ensureRoomNameUnique(roomName) {
@@ -70,16 +54,18 @@ async function ensureRoomNameUnique(roomName) {
   }
 }
 
-async function createRoom(socketId, roomName, maxUserCnt) {
-  if (!socketId || !roomName || !roomName.trim()) {
+async function createRoom(socketId, roomName, maxUserCnt, isPrivate = false) {
+  const trimmedName = sanitizeRoomName(roomName);
+  if (!socketId || !trimmedName) {
     throw new Error('필수 입력값이 누락되었습니다.');
   }
 
-  if (maxUserCnt && (maxUserCnt < 2 || maxUserCnt > 8)) {
-    throw new Error('최대 인원수는 2명 이상 8명 이하여야 합니다.');
+  // 정수 2~6만 허용 (문자열·소수·큰 수로 인원 제한을 무력화하지 못하게)
+  if (maxUserCnt === undefined || maxUserCnt === null) maxUserCnt = 4;
+  if (!Number.isInteger(maxUserCnt) || maxUserCnt < 2 || maxUserCnt > 6) {
+    throw new Error('최대 인원수는 2명 이상 6명 이하여야 합니다.');
   }
 
-  const trimmedName = roomName.trim();
   await ensureRoomNameUnique(trimmedName);
 
   const currentRoomId = await userService.getUserRoom(socketId);
@@ -106,7 +92,8 @@ async function createRoom(socketId, roomName, maxUserCnt) {
       cardPack: []
     }],
     status: 'waiting',
-    maxUserCnt: maxUserCnt || 4,
+    maxUserCnt,
+    private: isPrivate === true, // 비공개: 방 목록에 안 보이고 초대 링크(방 ID)로만 입장
     upCardList: [],
     turn: 0,
     createdAt: new Date().toISOString(),
@@ -184,7 +171,6 @@ async function leaveRoom(socketId, roomId) {
   }
 
   const wasManager = room.users[userIndex].manager;
-  const wasPlaying = detachPlayerFromGame(room, userIndex, socketId);
   room.users.splice(userIndex, 1);
   await userService.setUserRoom(socketId, '');
 
@@ -193,14 +179,8 @@ async function leaveRoom(socketId, roomId) {
     return {
       updatedUsers: [],
       roomRemoved: true,
-      newManager: null,
-      wasPlaying,
-      room: null
+      newManager: null
     };
-  }
-
-  if (wasPlaying && room.gameState.currentTurn >= room.users.length) {
-    room.gameState.currentTurn = 0;
   }
 
   let newManager = null;
@@ -209,14 +189,32 @@ async function leaveRoom(socketId, roomId) {
     newManager = room.users[0];
   }
 
+  // 게임 중 퇴장: 차례(currentTurn)는 users 배열의 "위치"를 가리키므로 퇴장자의 위치에 맞춰 보정하지 않으면
+  // 엉뚱한 사람이 차례를 가져가거나 아무도 낼 수 없는 상태가 된다.
+  if (room.status === 'playing' && room.gameState) {
+    const turn = room.gameState.currentTurn ?? 0;
+    if (userIndex < turn) {
+      room.gameState.currentTurn = turn - 1; // 앞사람이 빠지면 한 칸 당겨 같은 사람이 계속 차례를 가진다
+    }
+    // userIndex === turn: 인덱스 유지 → 배열이 당겨져 다음 사람이 차례를 이어받는다
+    if (room.gameState.currentTurn >= room.users.length) {
+      room.gameState.currentTurn = 0;
+    }
+    // 퇴장자가 바닥에 낸 카드 더미는 벨 판정(맨 위 카드 합)에 영향을 주지 않도록 제거
+    if (room.gameState.playerStacks) {
+      delete room.gameState.playerStacks[socketId];
+    }
+    // 바닥이 바뀌었으므로 직전 바닥(벨 시간 보정용)은 더 이상 쓰지 않는다
+    room.gameState.prevTopCards = null;
+    room.gameState.boardSeq = (room.gameState.boardSeq || 0) + 1;
+  }
+
   await persistRoom(room);
 
   return {
     updatedUsers: room.users,
     roomRemoved: false,
-    newManager,
-    wasPlaying,
-    room
+    newManager
   };
 }
 
@@ -233,11 +231,6 @@ async function getWaitingRooms() {
     .filter(Boolean);
 }
 
-async function getWaitingRoomSummaries() {
-  const rooms = await getWaitingRooms();
-  return rooms.map(toRoomSummary);
-}
-
 async function getRoomById(roomId) {
   return fetchRoom(roomId);
 }
@@ -247,16 +240,8 @@ async function getRoomByUser(socketId) {
   return roomId ? fetchRoom(roomId) : null;
 }
 
-async function updateRoomStatus(roomId, status) {
-  const room = await fetchRoom(roomId);
-  if (!room) return false;
-  room.status = status;
-  await persistRoom(room);
-  return true;
-}
-
-async function saveRoomState(room) {
-  await persistRoom(room);
+async function saveRoomState(room, options) {
+  await persistRoom(room, options);
 }
 
 module.exports = {
@@ -264,9 +249,7 @@ module.exports = {
   joinRoom,
   leaveRoom,
   getWaitingRooms,
-  getWaitingRoomSummaries,
   getRoomById,
   getRoomByUser,
-  updateRoomStatus,
   saveRoomState
 };

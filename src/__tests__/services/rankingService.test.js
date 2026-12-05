@@ -30,12 +30,12 @@ const mockRedis = {
     return zsetOf(key).get(member) ?? null;
   }),
   expire: jest.fn(async () => true),
-  // MULTI 파이프라인: hGetAll 호출을 모았다가 exec 시 결과 배열로 반환
+  // pipeline: 호출을 모았다가 exec 에서 순서대로 결과 반환
   multi: jest.fn(() => {
-    const keys = [];
+    const ops = [];
     const pipeline = {
-      hGetAll: (key) => { keys.push(key); return pipeline; },
-      exec: async () => keys.map((key) => store[key] ?? {}),
+      hGetAll: (key) => { ops.push(() => store[key] ?? {}); return pipeline; },
+      exec: async () => ops.map((op) => op()),
     };
     return pipeline;
   }),
