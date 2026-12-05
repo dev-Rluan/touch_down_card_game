@@ -9,7 +9,7 @@ import HowToPlay from '../components/HowToPlay.jsx';
 
 export default function WaitingScreen() {
   const { state, emit, dispatch } = useGame();
-  const { users, maxUserCnt, isPrivate, roomName, roomId, countdown, countdownSub, mySocketId } = state;
+  const { users, maxUserCnt, isPrivate, roomName, roomId, countdown, countdownSub, mySocketId, offlineIds } = state;
 
   const readyCount = users.filter(u => u.readyStatus === 'ready').length;
   const totalCount = users.length;
@@ -45,6 +45,15 @@ export default function WaitingScreen() {
 
   const myUser = users.find(u => u.id === mySocketId);
   const isReady = myUser?.readyStatus === 'ready';
+  const isManager = !!myUser?.manager;
+
+  // 방장만: 대기실에서 다른 플레이어 내보내기 (연결이 끊겨 돌아오지 않는 사람 등)
+  function handleKick(player) {
+    const msg = offlineIds[player.id]
+      ? `연결이 끊긴 ${player.name}님을 방에서 내보낼까요?`
+      : `${player.name}님을 방에서 내보낼까요?`;
+    if (window.confirm(msg)) emit('kickPlayer', player.id);
+  }
 
   return (
     <>
@@ -95,6 +104,8 @@ export default function WaitingScreen() {
               key={player.id}
               player={player}
               isMe={player.id === mySocketId}
+              offline={!!offlineIds[player.id]}
+              onKick={isManager && player.id !== mySocketId ? () => handleKick(player) : null}
             />
           ))}
           {/* 빈 슬롯 */}

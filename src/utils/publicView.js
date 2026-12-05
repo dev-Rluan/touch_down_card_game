@@ -4,9 +4,13 @@
 // 이를 그대로 emit 하면 개발자도구로 상대 카드를 전부 볼 수 있으므로,
 // 클라이언트에는 화면에 필요한 공개 정보(장수 등)만 보낸다. 손패는 'yourHand' 로 본인에게만 전달한다.
 
+const disconnectGrace = require('../socket/disconnectGrace');
+
 function toPublicUser(user) {
   if (!user) return user;
   return {
+    // 연결이 끊겨 돌아오기를 기다리는 중 (화면에 '연결 끊김' 표시용)
+    offline: disconnectGrace.isOffline(user.id),
     id: user.id,
     name: user.name,
     readyStatus: user.readyStatus,

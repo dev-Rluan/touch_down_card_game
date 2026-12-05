@@ -13,7 +13,7 @@ const secretRoom = () => ({
 describe('publicView', () => {
   test('유저: 손패는 빼고 장수만 보낸다', () => {
     const u = toPublicUser(secretRoom().users[0]);
-    expect(u).toEqual({ id: 'a', name: 'A', readyStatus: 'playing', manager: true, score: 3, cardCount: 2, isActive: true });
+    expect(u).toEqual({ offline: false, id: 'a', name: 'A', readyStatus: 'playing', manager: true, score: 3, cardCount: 2, isActive: true });
     expect(u).not.toHaveProperty('cardPack');
   });
 

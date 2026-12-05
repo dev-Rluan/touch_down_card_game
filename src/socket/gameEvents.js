@@ -15,6 +15,7 @@ const bellTiming = require('../utils/bellTiming');
 const rankingService = require('../services/rankingService');
 const achievementService = require('../services/achievementService');
 const dailyMissionService = require('../services/dailyMissionService');
+const disconnectGrace = require('./disconnectGrace');
 
 /**
  * 방의 모든 플레이어에게 각자의 남은 카드 장수를 보낸다 (본인에게만 전달 — io.to(socketId)).
@@ -50,6 +51,103 @@ async function withUserRoom(socket, errorEvent, fn) {
       return;
     }
     await fn(room);
+  });
+}
+
+/**
+ * 카드 한 장을 내고 결과를 방 전체에 알린다. 사람이 낸 카드와 연결이 끊긴 사람의 자동 진행이 같은 흐름을 쓴다.
+ * 호출자는 방 락을 잡고 있어야 한다. 낸 사람 이름을 돌려준다.
+ */
+async function playAndBroadcast(io, room, playerId, cardIndex = 0, { auto = false } = {}) {
+  // 읽어 둔 room 을 서비스에 넘겨 재사용한다 (저장도 여기서 1회)
+  const result = await gameService.playCard(room.id, playerId, cardIndex, room);
+  // 바닥이 바뀌었으므로 이후의 벨은 새 라운드로 센다
+  bellOrder.clearRound(room.id);
+  const playerName = room.users.find(u => u.id === playerId)?.name || null;
+  io.to(room.id).emit('cardPlayed', {
+    playerId,
+    playerName,
+    // 연결이 끊긴 사람 대신 서버가 낸 카드
+    auto,
+    // 공개용 결과만 보낸다: 벨 정답(isHalliGalli)을 보내면 개발자도구로 "지금 치면 성공"을 알 수 있고,
+    // 중앙 카드 전체 목록은 가려진 카드까지 드러내며 판마다 계속 커진다
+    result: {
+      playedCard: result.playedCard,
+      nextTurn: result.nextTurn,
+      playerCardCount: result.playerCardCount,
+      centerCount: (result.centerCards || []).length,
+      boardSeq: result.boardSeq,
+    }
+  });
+
+  // playCard 가 room 을 변경·저장했으므로 같은 객체의 손패가 최신 상태다
+  emitHands(io, room);
+
+  const gameEndResult = await gameService.checkGameEnd(room.id, room);
+  if (gameEndResult.isEnded) {
+    bellOrder.clearRound(room.id);
+    io.to(room.id).emit('gameEnd', gameEndResult);
+    // 리텐션 훅: 게임 종료 시 랭킹/업적/미션 비동기 갱신
+    setImmediate(() => handleGameEndRetention(io, room, gameEndResult));
+    onGameEnded(io, room);
+    // 끝난 방은 다시 대기 상태 → 로비 목록에 다시 보이도록
+    await broadcastLobby(io);
+  } else {
+    scheduleAutoPlay(io, room.id);
+  }
+  return playerName;
+}
+
+// ── 연결이 끊긴 플레이어 자동 진행 ─────────────────────────────────────────
+// 게임 중 연결이 끊긴 사람은 방에서 빼지 않고, 차례가 오면 잠깐 뒤 서버가 맨 위 카드를 대신 낸다.
+// 그래서 끊긴 사람 때문에 게임이 멈추지 않는다. (벨은 대신 누르지 않는다)
+const AUTO_PLAY_DELAY_MS = (() => {
+  const v = parseInt(process.env.AUTO_PLAY_DELAY_MS, 10);
+  return Number.isFinite(v) && v >= 0 ? v : 1500;
+})();
+const autoPlayTimers = new Map(); // roomId -> timeout
+
+/** 지금 차례인 사람이 연결 끊김 상태면 잠시 뒤 대신 카드를 내도록 예약한다. 여러 번 불러도 안전하다. */
+function scheduleAutoPlay(io, roomId) {
+  if (!roomId) return;
+  const prev = autoPlayTimers.get(roomId);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    autoPlayTimers.delete(roomId);
+    runAutoPlay(io, roomId).catch(err => console.error('[autoPlay Error]', err));
+  }, AUTO_PLAY_DELAY_MS);
+  if (timer.unref) timer.unref();
+  autoPlayTimers.set(roomId, timer);
+}
+
+async function runAutoPlay(io, roomId) {
+  await withRoomLock(roomId, async () => {
+    const room = await roomService.getRoomById(roomId);
+    if (!room || room.status !== 'playing' || room.gameState?.phase !== 'playing') return;
+    const current = room.users[room.gameState.currentTurn];
+    if (!current || !disconnectGrace.isOffline(current.id)) return;
+    if (!(current.cardPack || []).length) return;
+    await playAndBroadcast(io, room, current.id, 0, { auto: true });
+    console.log(`[Game] 자동 진행 - 연결 끊긴 플레이어 ${current.name} 대신 카드 내기`);
+  });
+}
+
+/**
+ * 게임이 끝났을 때: 자동 진행 예약을 지우고, 아직 돌아오지 않은 사람은 대기실 유예(기본 2분)를 건다.
+ * (그 사이 방장이 내보낼 수 있고, 돌아오면 그대로 대기실에 남는다)
+ */
+function onGameEnded(io, room) {
+  const prev = autoPlayTimers.get(room.id);
+  if (prev) {
+    clearTimeout(prev);
+    autoPlayTimers.delete(room.id);
+  }
+  // userEvents 가 이 모듈을 불러오므로 순환을 피해 여기서 불러온다
+  const { cleanupDisconnectedUser } = require('./userEvents');
+  (room.users || []).forEach(u => {
+    if (disconnectGrace.isOffline(u.id) && !disconnectGrace.isPending(u.id)) {
+      disconnectGrace.schedule(u.id, disconnectGrace.WAITING_GRACE_MS, () => cleanupDisconnectedUser(io, u.id));
+    }
   });
 }
 
@@ -131,38 +229,7 @@ module.exports = function(socket, io) {
     }
     try {
       await withUserRoom(socket, 'playCardError', async (room) => {
-        // 읽어 둔 room 을 서비스에 넘겨 재사용한다 (저장도 여기서 1회)
-        const result = await gameService.playCard(room.id, socket.id, cardIndex, room);
-        // 바닥이 바뀌었으므로 이후의 벨은 새 라운드로 센다
-        bellOrder.clearRound(room.id);
-        const playerName = room.users.find(u => u.id === socket.id)?.name || null;
-        io.to(room.id).emit('cardPlayed', {
-          playerId: socket.id,
-          playerName,
-          // 공개용 결과만 보낸다: 벨 정답(isHalliGalli)을 보내면 개발자도구로 "지금 치면 성공"을 알 수 있고,
-          // 중앙 카드 전체 목록은 가려진 카드까지 드러내며 판마다 계속 커진다
-          result: {
-            playedCard: result.playedCard,
-            nextTurn: result.nextTurn,
-            playerCardCount: result.playerCardCount,
-            centerCount: (result.centerCards || []).length,
-            boardSeq: result.boardSeq,
-          }
-        });
-
-        // playCard 가 room 을 변경·저장했으므로 같은 객체의 손패가 최신 상태다
-        emitHands(io, room);
-
-        const gameEndResult = await gameService.checkGameEnd(room.id, room);
-        if (gameEndResult.isEnded) {
-          bellOrder.clearRound(room.id);
-          io.to(room.id).emit('gameEnd', gameEndResult);
-          // 리텐션 훅: 게임 종료 시 랭킹/업적/미션 비동기 갱신
-          setImmediate(() => handleGameEndRetention(io, room, gameEndResult));
-          // 끝난 방은 다시 대기 상태 → 로비 목록에 다시 보이도록
-          await broadcastLobby(io);
-        }
-
+        const playerName = await playAndBroadcast(io, room, socket.id, cardIndex);
         console.log(`[Game] 카드 내기 - 플레이어: ${playerName}, 카드 인덱스: ${cardIndex}`);
       });
     } catch (error) {
@@ -302,7 +369,11 @@ async function judgeBells(io, roomId, presses) {
           bellOrder.clearRound(room.id);
           io.to(room.id).emit('gameEnd', gameEndResult);
           setImmediate(() => handleGameEndRetention(io, room, gameEndResult));
+          onGameEnded(io, room);
           await broadcastLobby(io);
+        } else {
+          // 벨 결과로 차례가 끊긴 사람에게 넘어갔을 수 있다
+          scheduleAutoPlay(io, room.id);
         }
 
         if (result.success) {
@@ -397,3 +468,6 @@ async function recordBellSuccess(io, socketId) {
 
 module.exports.handleGameEndRetention = handleGameEndRetention;
 module.exports.recordBellSuccess = recordBellSuccess;
+
+module.exports.scheduleAutoPlay = scheduleAutoPlay;
+module.exports.onGameEnded = onGameEnded;

@@ -12,10 +12,10 @@ import { onFx } from '../fx/fxBus.js';
 import { playSound, vibrate } from '../fx/sound.js';
 import { deckToStack, sweepTo, failToDiscard, floatText, flash } from '../fx/effects.js';
 
-function PlayerStack({ playerId, playerName, cards, isCurrentTurn, isMe, cardCount, eliminated, bellRank, children }) {
+function PlayerStack({ playerId, playerName, cards, isCurrentTurn, isMe, cardCount, eliminated, bellRank, offline, children }) {
   return (
     <div
-      className={`player-stack ${isCurrentTurn ? (isMe ? 'my-turn' : 'other-turn') : ''} ${eliminated ? 'eliminated' : ''}`}
+      className={`player-stack ${isCurrentTurn ? (isMe ? 'my-turn' : 'other-turn') : ''} ${eliminated ? 'eliminated' : ''} ${offline ? 'offline' : ''}`}
       data-stack-id={playerId}
     >
       <div className="player-stack-header">
@@ -23,6 +23,7 @@ function PlayerStack({ playerId, playerName, cards, isCurrentTurn, isMe, cardCou
         {eliminated
           ? <span className="turn-badge out-badge">탈락</span>
           : <span className="player-stack-count">🃏 {cardCount ?? cards.length}</span>}
+        {offline && !eliminated && <span className="turn-badge offline-badge" title="연결이 끊겨 차례가 오면 카드가 자동으로 나가요">연결 끊김 · 자동</span>}
         {isCurrentTurn && !eliminated && (
           <span className={`turn-badge ${isMe ? 'my-turn-badge' : 'other-turn-badge'}`}>
             {isMe ? '내 턴' : '상대 턴'}
@@ -239,6 +240,7 @@ export default function GameScreen() {
                     cardCount={player.cardCount}
                     eliminated={isOut(player)}
                     bellRank={rankOf[player.id]}
+                    offline={!!state.offlineIds[player.id]}
                   >
                     {isMe && (
                       <div className="player-section">

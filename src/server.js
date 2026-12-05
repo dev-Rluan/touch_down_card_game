@@ -8,9 +8,17 @@ const isProduction = process.env.NODE_ENV === 'production';
 const accountsEnabled = process.env.ENABLE_ACCOUNTS === 'true';
 // 리버스 프록시(Koyeb, Nginx 등) 뒤에서 HTTPS/클라이언트 IP를 올바르게 인식
 app.set('trust proxy', 1);
+const { RECOVERY_MS } = require('./socket/disconnectGrace');
 const io = require('socket.io')(server, {
   // 메시지 1개 최대 크기 (기본 1MB → 32KB). 가장 큰 정상 메시지(피드백 1,000자)도 수 KB 이하
   maxHttpBufferSize: 32 * 1024,
+  // 앱 전환·화면 꺼짐 등으로 잠깐 끊겼다 돌아오면 같은 소켓 ID·방·놓친 메시지를 그대로 복구한다.
+  // 그동안 방 자리는 socket/disconnectGrace.js 가 지켜 준다.
+  connectionStateRecovery: {
+    maxDisconnectionDuration: RECOVERY_MS,
+    // IP당 연결 수 제한(connectionLimit)이 복구된 연결도 다시 세도록 미들웨어를 건너뛰지 않는다
+    skipMiddlewares: false,
+  },
   cors: {
     // 운영에서 SOCKET_ALLOW_ORIGINS 미설정 시 동일 출처만 허용(false), 개발은 모두 허용
     origin: process.env.SOCKET_ALLOW_ORIGINS

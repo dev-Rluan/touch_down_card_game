@@ -6,6 +6,7 @@ const gameService = require('../services/gameService');
 const { withRoomLock } = require('./roomLock');
 const { broadcastLobby } = require('../socket/lobbyBroadcast');
 const roomService = require('../services/roomService');
+const disconnectGrace = require('../socket/disconnectGrace');
 
 // 방별 게임 시작 카운트다운 타이머 관리
 const gameStartTimers = new Map(); // roomId -> { intervalId, timeoutId, secondsLeft }
@@ -34,6 +35,8 @@ function clearGameCountdown(io, roomId, reason = 'canceled') {
 function canStartGame(room) {
   if (!room) return false;
   if (!Array.isArray(room.users) || room.users.length < 2) return false;
+  // 연결이 끊긴 사람이 있으면 시작하지 않는다 (돌아오거나 방장이 내보낸 뒤 다시 준비)
+  if (room.users.some(u => disconnectGrace.isOffline(u.id))) return false;
   return room.users.every(u => u.readyStatus === 'ready');
 }
 
