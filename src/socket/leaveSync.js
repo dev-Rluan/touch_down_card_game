@@ -13,11 +13,16 @@ async function syncGameAfterLeave(io, roomId) {
   if (!room || room.status !== 'playing' || !room.gameState) return;
 
   const ended = await gameService.checkGameEnd(roomId, room);
+  // gameEvents 가 이 모듈을 간접적으로 불러오므로 순환을 피해 여기서 불러온다
+  const { onGameEnded, scheduleAutoPlay } = require('./gameEvents');
   if (ended.isEnded) {
     io.to(roomId).emit('gameEnd', ended);
+    onGameEnded(io, room);
     return;
   }
   io.to(roomId).emit('gameState', gameService.buildGameState(room));
+  // 나간 사람 다음 차례가 연결 끊긴 사람이면 대신 진행
+  scheduleAutoPlay(io, roomId);
 }
 
 module.exports = { syncGameAfterLeave };

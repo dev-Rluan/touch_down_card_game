@@ -357,6 +357,15 @@ export function GameProvider({ children }) {
     socket.on('leaveUser', (payload) => {
       const users = Array.isArray(payload) ? payload : (payload?.users || []);
       dispatch({ type: 'USERS_UPDATED', users });
+      if (payload?.kicked?.name) {
+        dispatch({ type: 'SHOW_NOTIFICATION', message: `${payload.kicked.name}님이 방에서 나갔습니다.`, notifType: 'info' });
+      }
+    });
+
+    // 방장이 대기실에서 나를 내보냄 → 로비로
+    socket.on('kicked', (data) => {
+      dispatch({ type: 'ROOM_LEFT' });
+      dispatch({ type: 'SHOW_NOTIFICATION', message: data?.message || '방장이 방에서 내보냈습니다.', notifType: 'warning' });
     });
 
     socket.on('leaveRoomResult', ({ status }) => {
@@ -451,7 +460,7 @@ export function GameProvider({ children }) {
     // 서버 에러 이벤트 → 사용자 알림
     const errorEvents = [
       'createRoomError', 'roomListError', 'faildJoinRoom', 'readyError',
-      'playCardError', 'gameStateError', 'name change error', 'chatError',
+      'playCardError', 'gameStateError', 'name change error', 'chatError', 'kickError',
     ];
     errorEvents.forEach(evt => {
       socket.on(evt, (message) => {

@@ -8,18 +8,27 @@ afterEach(() => {
 
 describe('graceFor', () => {
   test('직접 나간 경우는 기다리지 않는다', () => {
-    expect(grace.graceFor('client namespace disconnect', 'waiting')).toBe(0);
-    expect(grace.graceFor('server namespace disconnect', 'playing')).toBe(0);
+    expect(grace.graceFor('client namespace disconnect')).toBe(0);
+    expect(grace.graceFor('server namespace disconnect')).toBe(0);
   });
 
-  test('앱 전환 등으로 끊기면 대기실은 길게, 게임 중은 짧게 기다린다', () => {
-    expect(grace.graceFor('transport close', 'waiting')).toBe(grace.WAITING_GRACE_MS);
-    expect(grace.graceFor('ping timeout', 'playing')).toBe(grace.PLAYING_GRACE_MS);
-    expect(grace.PLAYING_GRACE_MS).toBeLessThan(grace.WAITING_GRACE_MS);
+  test('앱 전환 등으로 끊기면 대기실 유예만큼 기다린다', () => {
+    expect(grace.graceFor('transport close')).toBe(grace.WAITING_GRACE_MS);
+    expect(grace.graceFor('ping timeout')).toBe(grace.WAITING_GRACE_MS);
   });
 
-  test('방에 없어도 유예한다 (로비에서 앱 전환 후 돌아와도 닉네임 유지)', () => {
-    expect(grace.graceFor('transport close', null)).toBe(grace.WAITING_GRACE_MS);
+  test('소켓 복구 허용 시간은 대기실 유예보다 짧지 않다', () => {
+    expect(grace.RECOVERY_MS).toBeGreaterThanOrEqual(grace.WAITING_GRACE_MS);
+  });
+});
+
+describe('markOffline', () => {
+  test('게임 중 끊김: 정리 타이머 없이 끊김 상태만 둔다', () => {
+    grace.markOffline('s1');
+    expect(grace.isOffline('s1')).toBe(true);
+    expect(grace.isPending('s1')).toBe(false);
+    expect(grace.cancel('s1')).toBe(true);
+    expect(grace.isOffline('s1')).toBe(false);
   });
 });
 
@@ -40,7 +49,9 @@ describe('schedule / cancel', () => {
   test('유예 중에 다시 연결되면 정리하지 않는다', async () => {
     const cleanup = jest.fn();
     await grace.schedule('s1', 1000, cleanup);
+    expect(grace.isOffline('s1')).toBe(true);
     expect(grace.cancel('s1')).toBe(true);
+    expect(grace.isOffline('s1')).toBe(false);
 
     jest.advanceTimersByTime(5000);
     await Promise.resolve();

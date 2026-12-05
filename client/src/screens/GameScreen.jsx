@@ -23,7 +23,7 @@ function PlayerStack({ playerId, playerName, cards, isCurrentTurn, isMe, cardCou
         {eliminated
           ? <span className="turn-badge out-badge">탈락</span>
           : <span className="player-stack-count">🃏 {cardCount ?? cards.length}</span>}
-        {offline && !eliminated && <span className="turn-badge offline-badge" title="연결이 끊겨 돌아오길 기다리는 중">연결 끊김</span>}
+        {offline && !eliminated && <span className="turn-badge offline-badge" title="연결이 끊겨 차례가 오면 카드가 자동으로 나가요">연결 끊김 · 자동</span>}
         {isCurrentTurn && !eliminated && (
           <span className={`turn-badge ${isMe ? 'my-turn-badge' : 'other-turn-badge'}`}>
             {isMe ? '내 턴' : '상대 턴'}

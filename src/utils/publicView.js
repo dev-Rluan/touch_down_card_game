@@ -10,7 +10,7 @@ function toPublicUser(user) {
   if (!user) return user;
   return {
     // 연결이 끊겨 돌아오기를 기다리는 중 (화면에 '연결 끊김' 표시용)
-    offline: disconnectGrace.isPending(user.id),
+    offline: disconnectGrace.isOffline(user.id),
     id: user.id,
     name: user.name,
     readyStatus: user.readyStatus,

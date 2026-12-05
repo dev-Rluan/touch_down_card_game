@@ -125,20 +125,38 @@ module.exports = function(socket, io) {
       console.log(`[Socket] 클라이언트 연결 해제: ${socketId} (${reason})`);
 
       const roomId = await userService.getUserRoom(socketId);
-      let roomStatus = null;
-      if (roomId) {
+      const delay = disconnectGrace.graceFor(reason);
+      if (!roomId) {
+        await disconnectGrace.schedule(socketId, delay, () => cleanupDisconnectedUser(io, socketId));
+        return;
+      }
+      // 게임 종료와 엇갈리지 않도록 방 상태 확인과 끊김 표시를 방 락 안에서 한다
+      // (게임이 끝나는 쪽도 같은 락 안에서 끊긴 사람에게 대기실 유예를 건다)
+      let cleanupNow = false;
+      await withRoomLock(roomId, async () => {
         const room = await roomService.getRoomById(roomId);
-        roomStatus = room?.status || null;
         // 끊긴 사람을 기다리는 동안 게임이 시작되지 않도록 카운트다운은 바로 취소
         clearGameCountdown(io, roomId, 'user-disconnected');
-      }
-
-      const delay = disconnectGrace.graceFor(reason, roomStatus);
-      if (delay > 0 && roomId) {
-        // 같은 방 사람들에게 '연결 끊김' 표시
+        // 락을 기다리는 사이 같은 ID 로 이미 복구됐으면 끊김 처리하지 않는다
+        if (io.sockets?.sockets?.get(socketId)?.connected) return;
+        if (!(delay > 0)) {
+          cleanupNow = true; // 정리는 같은 락을 다시 잡으므로 락 밖에서
+          return;
+        }
         io.to(roomId).emit('playerConnection', { id: socketId, connected: false });
+        if (room?.status === 'playing') {
+          // 게임 중: 방에서 빼지 않고 '연결 끊김'으로 자리를 지킨다. 차례가 오면 서버가 대신 카드를 낸다.
+          // 게임이 끝나도 돌아오지 않으면 그때 대기실 유예가 시작된다 (gameEvents.onGameEnded)
+          disconnectGrace.markOffline(socketId);
+          require('./gameEvents').scheduleAutoPlay(io, roomId);
+        } else {
+          // 대기실: 유예 동안 자리를 지키고, 그 사이 방장이 내보낼 수 있다
+          await disconnectGrace.schedule(socketId, delay, () => cleanupDisconnectedUser(io, socketId));
+        }
+      });
+      if (cleanupNow) {
+        await disconnectGrace.schedule(socketId, 0, () => cleanupDisconnectedUser(io, socketId));
       }
-      await disconnectGrace.schedule(socketId, delay, () => cleanupDisconnectedUser(io, socketId));
     } catch (error) {
       console.error('[disconnect Error]', error);
     }
@@ -157,6 +175,7 @@ async function cleanupDisconnectedUser(io, socketId) {
       await withRoomLock(roomId, async () => {
         const currentRoom = await roomService.getRoomByUser(socketId);
         if (!currentRoom) return;
+        disconnectGrace.cancel(socketId);
         const result = await roomService.leaveRoom(socketId, currentRoom.id);
         clearGameCountdown(io, currentRoom.id, 'user-disconnected');
 

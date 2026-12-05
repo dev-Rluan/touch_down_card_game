@@ -7,6 +7,7 @@ const { clearGameCountdown } = require('../utils/gameCountdown');
 const { limiters } = require('../utils/socketRateLimiter');
 const { withRoomLock } = require('../utils/roomLock');
 const { syncGameAfterLeave } = require('./leaveSync');
+const disconnectGrace = require('./disconnectGrace');
 const { toPublicRoom, toPublicRooms, toPublicUser, toPublicUsers } = require('../utils/publicView');
 
 /**
@@ -134,6 +135,77 @@ module.exports = function(socket, io) {
         status: 400,
         message: error.message
       });
+    }
+  });
+
+  /**
+   * 방장이 대기실에서 다른 플레이어를 내보낸다 (주로 연결이 끊겨 돌아오지 않는 사람).
+   * 게임 중에는 내보낼 수 없다 — 게임 중 끊긴 사람은 서버가 대신 카드를 내며 진행한다.
+   */
+  socket.on('kickPlayer', async (targetId) => {
+    if (typeof targetId !== 'string' || !limiters.roomAction.allow(socket.id)) {
+      socket.emit('kickError', '요청이 너무 빠릅니다. 잠시 후 다시 시도하세요.');
+      return;
+    }
+    try {
+      const roomId = await userService.getUserRoom(socket.id);
+      if (!roomId) {
+        socket.emit('kickError', '참여 중인 방이 없습니다.');
+        return;
+      }
+      await withRoomLock(roomId, async () => {
+        const room = await roomService.getRoomById(roomId);
+        const me = room?.users.find(u => u.id === socket.id);
+        if (!me) {
+          socket.emit('kickError', '참여 중인 방이 없습니다.');
+          return;
+        }
+        if (!me.manager) {
+          socket.emit('kickError', '방장만 내보낼 수 있습니다.');
+          return;
+        }
+        if (room.status !== 'waiting') {
+          socket.emit('kickError', '게임 중에는 내보낼 수 없습니다.');
+          return;
+        }
+        if (targetId === socket.id) {
+          socket.emit('kickError', '자기 자신은 내보낼 수 없습니다.');
+          return;
+        }
+        const target = room.users.find(u => u.id === targetId);
+        if (!target) {
+          socket.emit('kickError', '이미 방에 없는 플레이어입니다.');
+          return;
+        }
+
+        // 끊긴 채 기다리던 사람이면 유예 정리를 멈추고 여기서 처리한다
+        disconnectGrace.cancel(targetId);
+        const result = await roomService.leaveRoom(targetId, roomId);
+        clearGameCountdown(io, roomId, 'user-kicked');
+
+        const targetSocket = io.sockets?.sockets?.get(targetId);
+        if (targetSocket?.connected) {
+          targetSocket.leave(roomId);
+          targetSocket.join('lobby');
+          targetSocket.emit('kicked', { roomId, message: '방장이 방에서 내보냈습니다.' });
+        } else {
+          // 연결이 없는 사람: 돌아와도 새로 접속한 것처럼 로비에서 시작하도록 유저 정보도 지운다
+          await userService.disconnectUser(targetId);
+        }
+
+        io.to(roomId).emit('leaveUser', {
+          users: toPublicUsers(result.updatedUsers),
+          newManager: toPublicUser(result.newManager),
+          kicked: { id: targetId, name: target.name },
+        });
+
+        const rooms = await roomService.getWaitingRooms();
+        io.to('lobby').emit('roomList', toPublicRooms(rooms));
+        console.log(`[Room] 내보내기 - 방 ID: ${roomId}, 대상: ${target.name}`);
+      });
+    } catch (error) {
+      console.error('[kickPlayer Error]', error);
+      socket.emit('kickError', error.message);
     }
   });
 };
